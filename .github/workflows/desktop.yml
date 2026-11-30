@@ -3,7 +3,7 @@ name: build-desktop-exe
 on:
   push:
     branches: [main]
-    paths: ['desktop/**', '.github/workflows/desktop.yml']
+    paths: ['desktop/**', 'www/**', '.github/workflows/desktop.yml']
   schedule:
     - cron: '0 3 * * 1'   # كل اثنين: إعادة بناء بأحدث محرك yt-dlp
   workflow_dispatch:
@@ -38,7 +38,8 @@ jobs:
         run: |
           cd desktop
           pyinstaller --onefile --windowed --noconfirm --name Manzel-PC \
-            --add-binary "ffmpeg.exe;." --collect-all yt_dlp manzel_pc.py
+            --add-binary "ffmpeg.exe;." --add-data "../www;www" \
+            --hidden-import tkinter --hidden-import tkinter.filedialog --collect-all yt_dlp manzel_pc.py
           ls -la dist
       - name: Publish release
         shell: bash

@@ -12,6 +12,144 @@
   }
   function on(ev, cb) { (listeners[ev] = listeners[ev] || []).push(cb); }
 
+  /* ---------------------- نسخة الكمبيوتر (Windows): نفس الواجهة، والمعالجة في برنامج على جهازك ---------------------- */
+  if (window.MANZEL_DESKTOP) {
+    var TOKEN = window.MANZEL_TOKEN || '';
+    var seq = 0;
+    function poll() {
+      fetch('/api/events?since=' + seq + '&k=' + encodeURIComponent(TOKEN)).then(function (r) { return r.json(); }).then(function (j) {
+        seq = j.seq;
+        (j.events || []).forEach(function (e) { fire(e.ev, e.data); });
+        poll();
+      }, function () { setTimeout(poll, 1500); });
+    }
+    function beat() { fetch('/api/ping').catch(function () {}); }
+    poll(); beat(); setInterval(beat, 4000);
+
+    function trimmer(a) {
+      return new Promise(function (resolve, reject) {
+        if (!document.getElementById('trimCss')) {
+          var st = document.createElement('style'); st.id = 'trimCss';
+          st.textContent =
+            '.trim-ov{position:fixed;inset:0;z-index:9999;background:#000;display:flex;flex-direction:column;color:#fff;font-family:inherit}' +
+            '.trim-top{display:flex;align-items:center;padding:10px 12px;gap:8px}.trim-top b{flex:1;text-align:center;font-size:17px}' +
+            '.trim-top button{background:#222;color:#fff;border:0;border-radius:10px;padding:10px 16px;font:inherit;cursor:pointer}' +
+            '.trim-ov video{flex:1;min-height:0;width:100%;background:#000;object-fit:contain;cursor:pointer}' +
+            '.trim-info{text-align:center;font-size:14px;padding:10px 12px 6px;direction:rtl}' +
+            '.trim-bar{position:relative;height:64px;margin:4px 28px;direction:ltr;touch-action:none;user-select:none;background:#222;border-radius:4px}' +
+            '.trim-bar canvas{position:absolute;inset:0;width:100%;height:100%;border-radius:4px}' +
+            '.trim-dim{position:absolute;top:0;bottom:0;background:rgba(0,0,0,.7)}' +
+            '.trim-sel{position:absolute;top:0;bottom:0;border-top:3px solid #fff;border-bottom:3px solid #fff;box-sizing:border-box;pointer-events:none}' +
+            '.trim-h{position:absolute;top:0;bottom:0;width:18px;background:#fff;border-radius:7px;cursor:ew-resize;display:grid;place-items:center}' +
+            '.trim-h i{width:3px;height:26px;background:#666;border-radius:2px;display:block}' +
+            '.trim-head{position:absolute;top:0;bottom:0;width:2px;background:#fff;pointer-events:none}' +
+            '.trim-foot{display:flex;flex-direction:column;align-items:center;gap:8px;padding:8px 14px 14px}' +
+            '.trim-foot label{font-size:14px;display:flex;gap:8px;align-items:center;cursor:pointer}' +
+            '.trim-done{width:100%;max-width:520px;min-height:52px;border:0;border-radius:14px;background:var(--accent,#C2410C);color:#fff;font:inherit;font-size:16px;font-weight:700;cursor:pointer}';
+          document.head.appendChild(st);
+        }
+        var src = '/file?p=' + encodeURIComponent(a.uri) + '&k=' + encodeURIComponent(TOKEN);
+        var ov = document.createElement('div'); ov.className = 'trim-ov'; ov.setAttribute('dir', 'rtl');
+        ov.innerHTML = '<div class="trim-top"><button type="button" class="tc">إلغاء</button><b>قص الفيديو</b><span style="width:64px"></span></div>' +
+          '<video playsinline preload="auto"></video><div class="trim-info"></div>' +
+          '<div class="trim-bar"><canvas></canvas><div class="trim-dim dl"></div><div class="trim-dim dr"></div><div class="trim-sel"></div>' +
+          '<div class="trim-head"></div><div class="trim-h hs"><i></i></div><div class="trim-h he"><i></i></div></div>' +
+          '<div class="trim-foot"><label><input type="checkbox" class="story"> ستوري: حد أقصى 60 ثانية</label>' +
+          '<button type="button" class="trim-done">تم — استخدم هذا المقطع</button></div>';
+        document.body.appendChild(ov);
+        var $ = function (s) { return ov.querySelector(s); };
+        var v = $('video'), bar = $('.trim-bar'), cv = $('canvas');
+        var D = 0, S = 0, E = 0, maxLen = 0, drag = null, ready = false;
+        function fmt(t) { t = Math.max(0, t); var s = Math.floor(t); return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2) + '.' + Math.floor((t - s) * 10); }
+        function minLen() { return Math.max(0.2, Math.min(1, D / 2)); }
+        function pos(t) { return D ? (t / D) * bar.clientWidth : 0; }
+        function layout() {
+          var W = bar.clientWidth, sx = pos(S), ex = pos(E);
+          $('.dl').style.cssText = 'left:0;width:' + sx + 'px'; $('.dr').style.cssText = 'left:' + ex + 'px;width:' + (W - ex) + 'px';
+          $('.trim-sel').style.cssText = 'left:' + sx + 'px;width:' + (ex - sx) + 'px';
+          $('.hs').style.left = (sx - 18) + 'px'; $('.he').style.left = ex + 'px';
+          $('.trim-info').textContent = 'البداية ' + fmt(S) + '   •   المدة ' + fmt(E - S) + '   •   النهاية ' + fmt(E);
+        }
+        function close() { clearInterval(tick); try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} ov.remove(); }
+        function fail(msg) { close(); var e = new Error(msg); e.code = 'unknown'; reject(e); }
+        v.addEventListener('error', function () { fail('تعذّرت معاينة هذا الفيديو.'); });
+        v.addEventListener('loadedmetadata', function () {
+          D = v.duration || 0; if (!D || !isFinite(D)) return fail('تعذّر قراءة الفيديو.');
+          var s = a.start > 0 ? a.start : 0, e = a.end > s ? Math.min(a.end, D) : (D > 60 ? 60 : D);
+          S = s; E = e; ready = true; layout(); v.currentTime = S; v.play().catch(function () {});
+          thumbs();
+        });
+        v.src = src;
+        var tick = setInterval(function () {
+          if (!ready || drag) return;
+          if (v.currentTime >= E || v.currentTime < S - 0.3) v.currentTime = S;
+          var hd = $('.trim-head'); if (v.currentTime >= S && v.currentTime <= E) { hd.style.display = ''; hd.style.left = pos(v.currentTime) + 'px'; } else hd.style.display = 'none';
+        }, 50);
+        v.addEventListener('click', function () { if (v.paused) v.play().catch(function () {}); else v.pause(); });
+        function thumbs() {
+          var tv = document.createElement('video'); tv.muted = true; tv.preload = 'auto'; tv.src = src;
+          var n = 10, i = 0, W = bar.clientWidth || 300, H = 64, dpr = window.devicePixelRatio || 1;
+          cv.width = W * dpr; cv.height = H * dpr; var g = cv.getContext('2d');
+          function next() {
+            if (i >= n || !document.body.contains(ov)) return;
+            tv.currentTime = D * (2 * i + 1) / (2 * n);
+          }
+          tv.addEventListener('seeked', function () {
+            try {
+              var sw = W / n * dpr, sh = H * dpr, ar = tv.videoWidth / tv.videoHeight, dw = sh * ar, sx = 0, sy = 0, sW = tv.videoWidth, sH = tv.videoHeight;
+              if (dw > sw) { sW = tv.videoHeight * (sw / sh); sx = (tv.videoWidth - sW) / 2; }
+              g.drawImage(tv, sx, sy, sW, sH, i * sw, 0, sw, sh);
+            } catch (e) {}
+            i++; next();
+          });
+          tv.addEventListener('loadeddata', next);
+        }
+        function clamp(x) { var r = bar.getBoundingClientRect(); return Math.max(0, Math.min(1, (x - r.left) / r.width)) * D; }
+        function onDown(which) { return function (ev) { ev.preventDefault(); drag = which; v.pause(); try { ev.target.setPointerCapture(ev.pointerId); } catch (e) {} }; }
+        $('.hs').addEventListener('pointerdown', onDown('s')); $('.he').addEventListener('pointerdown', onDown('e'));
+        window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+        function move(ev) {
+          if (!drag) return;
+          var t = clamp(ev.clientX);
+          if (drag === 's') { t = Math.min(t, E - minLen()); if (maxLen && E - t > maxLen) t = E - maxLen; S = Math.max(0, t); v.currentTime = S; }
+          else { t = Math.max(t, S + minLen()); if (maxLen && t - S > maxLen) t = S + maxLen; E = Math.min(D, t); v.currentTime = E; }
+          layout();
+        }
+        function up() { if (!drag) return; drag = null; v.currentTime = S; v.play().catch(function () {}); }
+        $('.story').addEventListener('change', function () {
+          maxLen = this.checked ? 60 : 0;
+          if (maxLen && E - S > maxLen) { E = Math.min(S + maxLen, D); layout(); }
+        });
+        function cleanup() { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); }
+        $('.tc').addEventListener('click', function () { cleanup(); close(); var e = new Error('تم إلغاء القص.'); e.code = 'cancelled'; reject(e); });
+        $('.trim-done').addEventListener('click', function () { cleanup(); var r = { start: S, end: E }; close(); resolve(r); });
+        window.addEventListener('resize', layout);
+      });
+    }
+
+    window.Native = {
+      isNative: true,
+      desktop: true,
+      on: on,
+      call: function (method, args) {
+        args = args || {};
+        if (method === 'openTrimmer') return trimmer(args);
+        if (method === 'readClipboard') {
+          return (navigator.clipboard && navigator.clipboard.readText)
+            ? navigator.clipboard.readText().then(function (t) { return { text: t }; }, function () { return { text: '' }; })
+            : Promise.resolve({ text: '' });
+        }
+        return fetch('/api/' + method, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Token': TOKEN }, body: JSON.stringify(args) })
+          .then(function (r) { return r.json(); })
+          .then(function (j) {
+            if (j.ok) return j.data;
+            var e = new Error(j.message || 'خطأ غير معروف'); e.code = j.code || 'unknown'; e.detail = j.detail; throw e;
+          }, function () { var e = new Error('تعذّر الاتصال بالبرنامج. أعد تشغيله.'); e.code = 'unknown'; throw e; });
+      }
+    };
+    return;
+  }
+
   if (isNative) {
     var P = (cap.Plugins && cap.Plugins.Manzel) || cap.registerPlugin('Manzel');
     ['started', 'progress', 'done', 'failed', 'apkProgress'].forEach(function (ev) {

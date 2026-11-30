@@ -1,71 +1,73 @@
 # -*- coding: utf-8 -*-
-"""منزّل للكمبيوتر — برنامج ويندوز واحد (exe) لتحميل الفيديو من الروابط العامة.
-كل شيء مدمج: محرك yt-dlp و ffmpeg. لا يحتاج تثبيت أي شيء آخر.
+"""منزّل للكمبيوتر (Windows).
+نفس واجهة التطبيق تماماً (من مجلد www) داخل نافذة تطبيق، وكل المعالجة على جهازك:
+yt-dlp لتنزيل الروابط العامة + ffmpeg للقص والتحويل والتركيب. بدون سيرفر خارجي.
 للاستخدام الشخصي على محتوى عام أو تملكه. لا يتجاوز أي حماية أو DRM."""
+import base64
+import json
+import mimetypes
 import os
-import queue
 import re
+import secrets
+import shutil
+import socket
 import subprocess
 import sys
 import threading
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import yt_dlp
+# في وضع النافذة (بدون كونسول) تكون stdout/stderr فارغة وتكسر بعض المكتبات
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w")
 
-APP_NAME = "منزّل"
-VERSION = "1.0.0"
+import yt_dlp  # noqa: E402
 
-QUALITIES = [
-    ("أعلى جودة (MP4)", "bv*+ba/b", False),
-    ("1080p", "bv*[height<=1080]+ba/b[height<=1080]/b", False),
-    ("720p", "bv*[height<=720]+ba/b[height<=720]/b", False),
-    ("480p", "bv*[height<=480]+ba/b[height<=480]/b", False),
-    ("صوت فقط MP3", "bestaudio/best", True),
-]
-
-ERRORS = [
-    ("private", "الفيديو خاص أو يحتاج تسجيل دخول. البرنامج يحمّل الروابط العامة فقط."),
-    ("login", "الفيديو خاص أو يحتاج تسجيل دخول. البرنامج يحمّل الروابط العامة فقط."),
-    ("drm", "هذا المحتوى محمي بـ DRM ولا يمكن تحميله."),
-    ("unsupported url", "الرابط غير مدعوم أو ليس رابط فيديو عاماً."),
-    ("is not a valid url", "هذا ليس رابطاً صحيحاً."),
-    ("unable to download", "مشكلة في الاتصال بالإنترنت أو الموقع. أعد المحاولة."),
-    ("urlopen error", "لا يوجد اتصال بالإنترنت."),
-    ("http error 403", "الموقع رفض الطلب (403)."),
-    ("http error 429", "طلبات كثيرة. انتظر قليلاً ثم أعد المحاولة."),
-    ("video unavailable", "الفيديو غير متاح أو تم حذفه."),
-]
+APP_VERSION = "1.1.0"
+PORT = 47821
+NOWIN = 0x08000000 if os.name == "nt" else 0
+IMG_EXT = {"jpg", "jpeg", "png", "webp", "bmp", "gif", "heic"}
+AUD_EXT = {"mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "wma"}
+VID_EXT = {"mp4", "mkv", "mov", "avi", "webm", "m4v", "3gp", "flv", "wmv", "ts", "mpg", "mpeg"}
 
 
-def friendly_error(msg):
-    low = (msg or "").lower()
-    for key, text in ERRORS:
-        if key in low:
-            return text
-    return "تعذّر إتمام العملية. تأكد من الرابط والاتصال، أو أن الموقع غيّر طريقة العرض."
-
-
+# ------------------------------------------------------------------ أدوات
 def resource_dir():
     return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
 
-def ffmpeg_location():
-    exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
-    p = os.path.join(resource_dir(), exe)
-    return resource_dir() if os.path.exists(p) else None
+def web_root():
+    for p in (os.path.join(resource_dir(), "www"), os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "www")):
+        if os.path.isfile(os.path.join(p, "index.html")):
+            return os.path.abspath(p)
+    raise RuntimeError("www not found")
 
 
-def default_folder():
-    base = os.path.join(os.path.expanduser("~"), "Videos")
+def ffbin():
+    p = os.path.join(resource_dir(), "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    return p if os.path.exists(p) else (shutil.which("ffmpeg") or "ffmpeg")
+
+
+def data_dir():
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    d = os.path.join(base, "Manzel")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def out_dir(audio):
+    home = os.path.expanduser("~")
+    sub = "Music" if audio else "Videos"
+    base = os.path.join(home, sub)
     if not os.path.isdir(base):
-        base = os.path.expanduser("~")
-    return os.path.join(base, "Manzel")
-
-
-def extract_url(text):
-    m = re.search(r"https?://[^\s<>\"']+", text or "")
-    return re.sub(r"[)\].,;،؛!؟]+$", "", m.group(0)) if m else ""
+        base = home
+    d = os.path.join(base, "Manzel")
+    os.makedirs(d, exist_ok=True)
+    return d
 
 
 def safe_name(n):
@@ -73,325 +75,743 @@ def safe_name(n):
     return n[:120]
 
 
-class Cancelled(Exception):
-    pass
+def unique_path(folder, base, ext):
+    p = os.path.join(folder, base + "." + ext)
+    i = 2
+    while os.path.exists(p):
+        p = os.path.join(folder, "%s (%d).%s" % (base, i, ext))
+        i += 1
+    return p
 
 
-def download(url, folder, qidx, custom_name, on_progress, cancel_flag):
-    """يحمّل رابطاً واحداً. on_progress(percent, text). يرجع اسم الملف النهائي."""
-    _, fmt, audio = QUALITIES[qidx]
-    os.makedirs(folder, exist_ok=True)
-    name = safe_name(custom_name)
-    tmpl = (name if name else "%(title).120B") + ".%(ext)s"
-    state = {"file": ""}
-
-    def hook(d):
-        if cancel_flag.is_set():
-            raise Cancelled()
-        if d.get("status") == "downloading":
-            tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-            pct = (d.get("downloaded_bytes", 0) / tot * 100) if tot else 0
-            sp = d.get("speed")
-            txt = "%.0f%%" % pct
-            if sp:
-                txt += "  •  %.1f MB/s" % (sp / 1048576)
-            on_progress(min(pct, 99), txt)
-        elif d.get("status") == "finished":
-            state["file"] = d.get("filename", "")
-            on_progress(99, "جاري المعالجة…")
-
-    opts = {
-        "format": fmt,
-        "outtmpl": os.path.join(folder, tmpl),
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "progress_hooks": [hook],
-        "restrictfilenames": False,
-        "windowsfilenames": True,
-        "retries": 5,
-        "fragment_retries": 5,
-        "noprogress": True,
-    }
-    loc = ffmpeg_location()
-    if loc:
-        opts["ffmpeg_location"] = loc
-    if audio:
-        opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]
-    else:
-        opts["merge_output_format"] = "mp4"
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        path = ""
-        try:
-            path = ydl.prepare_filename(info)
-            if audio:
-                path = os.path.splitext(path)[0] + ".mp3"
-            else:
-                mp4 = os.path.splitext(path)[0] + ".mp4"
-                path = mp4 if os.path.exists(mp4) else path
-        except Exception:
-            path = state["file"]
-    return path
+def ext_of(path):
+    return os.path.splitext(path)[1].lstrip(".").lower()
 
 
-def open_folder(path):
+class Err(Exception):
+    def __init__(self, code, message, detail=""):
+        super().__init__(message)
+        self.code, self.message, self.detail = code, message, detail
+
+
+def classify(msg):
+    low = (msg or "").lower()
+    if "drm" in low:
+        return Err("drm", "هذا المحتوى محمي بـ DRM ولا يمكن تحميله.", msg)
+    if "private" in low or "log in" in low or "login" in low or "sign in" in low and "bot" not in low or "cookies" in low or "not granting access" in low:
+        return Err("private", "الفيديو خاص أو يحتاج تسجيل دخول. البرنامج يحمّل الروابط العامة فقط.", msg)
+    if "unsupported url" in low or "not a valid url" in low:
+        return Err("unsupported", "الرابط غير مدعوم أو غير صحيح. تأكد أنه رابط فيديو عام.", msg)
+    if "urlopen" in low or "timed out" in low or "connection" in low or "network" in low or "getaddrinfo" in low:
+        return Err("network", "مشكلة في الاتصال بالإنترنت. تأكد من الشبكة وأعد المحاولة.", msg)
+    if "unavailable" in low or "removed" in low or "does not exist" in low or "not available" in low:
+        return Err("unavailable", "الفيديو غير متاح أو تم حذفه.", msg)
+    if "unable to extract" in low or "sign in to confirm" in low or "empty media" in low:
+        return Err("extractor", "الموقع غيّر طريقة العرض. حمّل أحدث نسخة من البرنامج ثم أعد المحاولة.", msg)
+    return Err("unknown", "تعذّر إتمام العملية. تأكد من الرابط والاتصال.", msg)
+
+
+# ------------------------------------------------------------------ الأحداث للواجهة
+EVENTS = []
+SEQ = 0
+COND = threading.Condition()
+CANCEL = {}
+SEM = threading.Semaphore(3)
+ALLOWED = set()  # ملفات اختارها المستخدم (للمعاينة في المحرر)
+LAST_PING = [time.time()]
+
+
+def emit(ev, data):
+    global SEQ
+    with COND:
+        SEQ += 1
+        EVENTS.append((SEQ, ev, data))
+        del EVENTS[:-3000]
+        COND.notify_all()
+
+
+def fail_event(jid, e):
+    if not isinstance(e, Err):
+        e = classify(str(e))
+    emit("failed", {"id": jid, "code": e.code, "message": e.message, "detail": (e.detail or "")[-300:]})
+
+
+# ------------------------------------------------------------------ ffmpeg
+def run_ffmpeg(jid, args, length, stage="processing"):
+    """يشغّل ffmpeg ويبث التقدم. يرفع Err عند الفشل."""
+    ev = CANCEL.setdefault(jid, threading.Event())
+    cmd = [ffbin(), "-hide_banner", "-nostdin", "-progress", "pipe:1", "-nostats"] + args
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NOWIN)
+    tail = []
+    last = 0
+    for raw in iter(p.stdout.readline, b""):
+        if ev.is_set():
+            p.kill()
+            break
+        line = raw.decode("utf-8", "replace").strip()
+        tail.append(line)
+        del tail[:-25]
+        if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+            try:
+                t = int(line.split("=", 1)[1]) / 1e6
+            except ValueError:
+                continue
+            if length > 0 and time.time() - last > 0.4:
+                last = time.time()
+                emit("progress", {"id": jid, "percent": max(0, min(99, t / length * 100)), "speed": "", "eta": -1, "stage": stage})
+    p.wait()
+    if ev.is_set():
+        raise Err("cancelled", "تم الإلغاء")
+    if p.returncode != 0:
+        t = "\n".join(tail)
+        if "matches no streams" in t:
+            raise Err("noaudio", "هذا الفيديو لا يحتوي على صوت.", t)
+        raise Err("convert", "تعذّرت معالجة الملف. ربما صيغته غير مدعومة.", t)
+
+
+def probe(path):
+    """مدة + وجود صوت/فيديو عبر ffmpeg -i (لا يوجد ffprobe)."""
     try:
-        if os.name == "nt":
-            os.startfile(path)  # noqa
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", path])
-        else:
-            subprocess.Popen(["xdg-open", path])
+        r = subprocess.run([ffbin(), "-hide_banner", "-i", path], capture_output=True, creationflags=NOWIN, timeout=30)
+        t = (r.stderr or b"").decode("utf-8", "replace")
+    except Exception:
+        return {"duration": 0.0, "audio": False, "video": False}
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", t)
+    dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
+    return {"duration": dur, "audio": bool(re.search(r"Stream #.*Audio:", t)), "video": bool(re.search(r"Stream #.*Video:", t))}
+
+
+def thumb_of(path, at):
+    try:
+        args = [ffbin(), "-hide_banner", "-loglevel", "error"]
+        if at > 0:
+            args += ["-ss", "%.2f" % at]
+        args += ["-i", path, "-frames:v", "1", "-vf", "scale=240:-2", "-f", "mjpeg", "-q:v", "5", "pipe:1"]
+        r = subprocess.run(args, capture_output=True, creationflags=NOWIN, timeout=30)
+        if r.stdout:
+            return "data:image/jpeg;base64," + base64.b64encode(r.stdout).decode()
     except Exception:
         pass
+    return ""
 
 
-class App(tk.Tk):
-    def __init__(self):
-        super().__init__()
-        self.title("%s — تحميل الفيديو" % APP_NAME)
-        self.geometry("760x560")
-        self.minsize(680, 500)
-        self.items = []  # dict: url, status, pct, iid
-        self.q = queue.Queue()
-        self.cancel = threading.Event()
-        self.busy = False
-        self.folder = tk.StringVar(value=default_folder())
-        self.quality = tk.StringVar(value=QUALITIES[0][0])
-        self.name = tk.StringVar()
-        self.url = tk.StringVar()
-        self.status = tk.StringVar(value="ألصق رابط فيديو عام وأضفه للقائمة.")
-        self._style()
-        self._build()
-        self.after(100, self._pump)
+def describe(path):
+    ext = ext_of(path)
+    name = os.path.basename(path)
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        size = 0
+    ALLOWED.add(os.path.abspath(path))
+    if ext in IMG_EXT:
+        return {"uri": path, "name": name, "size": size, "duration": 0.0, "thumb": thumb_of(path, 0), "type": "image"}
+    pr = probe(path)
+    typ = "audio" if (ext in AUD_EXT or (pr["audio"] and not pr["video"])) else "video"
+    th = thumb_of(path, 1.0 if pr["duration"] > 2 else 0) if typ == "video" else ""
+    return {"uri": path, "name": name, "size": size, "duration": pr["duration"], "thumb": th, "type": typ}
 
-    def _style(self):
-        st = ttk.Style(self)
+
+# ------------------------------------------------------------------ الطرق (نفس واجهة تطبيق الهاتف)
+def m_appInfo(a):
+    return {"engineVersion": yt_dlp.version.__version__, "appVersionName": APP_VERSION, "appVersionCode": 10100,
+            "sdk": 0, "updaterConfigured": False}
+
+
+def m_getActive(a):
+    return {"active": [], "finished": []}
+
+
+def m_ensurePermissions(a):
+    return {"granted": True}
+
+
+def m_clearWebCache(a):
+    return {}
+
+
+def m_loginStatus(a):
+    return {"instagram": False, "facebook": False}
+
+
+def m_logout(a):
+    return {}
+
+
+def m_checkAppUpdate(a):
+    return {"available": False, "configured": False, "currentCode": 10100, "currentName": APP_VERSION}
+
+
+def m_updateEngine(a):
+    return {"status": "uptodate", "version": yt_dlp.version.__version__}
+
+
+def unsupported(msg):
+    def f(a):
+        raise Err("unimplemented", msg)
+    return f
+
+
+def m_analyze(a):
+    url = a.get("url", "")
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True, "socket_timeout": 25}
+    if a.get("referer"):
+        opts["http_headers"] = {"Referer": a["referer"]}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:  # noqa
+        raise classify(str(e))
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next((x for x in info["entries"] if x), info)
+    heights = [f.get("height") or 0 for f in (info.get("formats") or []) if (f.get("vcodec") or "none") != "none"]
+    maxh = max(heights) if heights else 0
+    q = [{"id": "best", "label": "أعلى جودة", "detail": ("%dp" % maxh) if maxh else "", "fid": "bv*+ba/b", "recode": False, "size": 0}]
+    for h in (1080, 720, 480):
+        if not maxh or h <= maxh:
+            q.append({"id": str(h), "label": str(h), "detail": "%dp" % h,
+                      "fid": "bv*[height<=%d]+ba/b[height<=%d]/b" % (h, h), "recode": False, "size": 0})
+    q.append({"id": "audio", "label": "صوت فقط MP3", "detail": "", "fid": "audio", "recode": False, "size": 0})
+    return {"title": info.get("title") or "فيديو", "thumbnail": info.get("thumbnail") or "",
+            "duration": info.get("duration") or 0, "uploader": info.get("uploader") or info.get("channel") or "",
+            "extractor": info.get("extractor_key") or "", "qualities": q}
+
+
+def m_download(a):
+    jid = a["id"]
+    CANCEL[jid] = threading.Event()
+    threading.Thread(target=run_download, args=(a,), daemon=True).start()
+    return {"queued": True}
+
+
+def run_download(a):
+    jid, url = a["id"], a["url"]
+    ev = CANCEL[jid]
+    audio = a.get("quality") == "audio" or a.get("formatId") == "audio"
+    with SEM:
+        if ev.is_set():
+            return fail_event(jid, Err("cancelled", "تم الإلغاء"))
+        emit("started", {"id": jid})
         try:
-            st.theme_use("vista" if os.name == "nt" else "clam")
-        except Exception:
-            pass
-        self.font = ("Segoe UI", 11)
-        self.option_add("*Font", self.font)
-        st.configure("Treeview", rowheight=28)
-        st.configure("Accent.TButton", font=("Segoe UI", 11, "bold"))
+            folder = out_dir(audio)
+            title = safe_name(a.get("title") or "")
+            tmpl = (title if title else "%(title).120B") + ".%(ext)s"
+            sinfo = {}
 
-    def _build(self):
-        pad = {"padx": 12, "pady": 6}
-        top = ttk.Frame(self)
-        top.pack(fill="x", **pad)
-        ttk.Button(top, text="إضافة", command=self.add_url).pack(side="left")
-        ttk.Button(top, text="لصق", command=self.paste).pack(side="left", padx=(6, 0))
-        e = ttk.Entry(top, textvariable=self.url, justify="right")
-        e.pack(side="right", fill="x", expand=True, padx=(0, 0))
-        e.bind("<Return>", lambda _e: self.add_url())
-        ttk.Label(top, text=" الرابط:").pack(side="right")
-        self.entry = e
+            def hook(d):
+                if ev.is_set():
+                    raise Err("cancelled", "تم الإلغاء")
+                if d.get("status") == "downloading":
+                    tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                    pct = d.get("downloaded_bytes", 0) / tot * 100 if tot else 0
+                    sp = d.get("speed")
+                    emit("progress", {"id": jid, "percent": min(pct, 99), "eta": d.get("eta") if d.get("eta") is not None else -1,
+                                      "speed": ("%.1fMiB/s" % (sp / 1048576)) if sp else "", "stage": "downloading"})
+                elif d.get("status") == "finished":
+                    emit("progress", {"id": jid, "percent": 99, "speed": "", "eta": 0, "stage": "audio" if audio else "merging"})
 
-        opt = ttk.Frame(self)
-        opt.pack(fill="x", **pad)
-        ttk.Combobox(opt, textvariable=self.quality, state="readonly", width=20,
-                     values=[q[0] for q in QUALITIES], justify="right").pack(side="right")
-        ttk.Label(opt, text="الجودة:").pack(side="right", padx=(12, 4))
-        ttk.Entry(opt, textvariable=self.name, width=26, justify="right").pack(side="right")
-        ttk.Label(opt, text="اسم الملف (اختياري، لرابط واحد):").pack(side="right", padx=(12, 4))
+            class Quiet:
+                def debug(self, m): pass
+                def info(self, m): pass
+                def warning(self, m): pass
+                def error(self, m): sinfo["err"] = m
 
-        fol = ttk.Frame(self)
-        fol.pack(fill="x", **pad)
-        ttk.Button(fol, text="اختيار…", command=self.choose_folder).pack(side="left")
-        ttk.Button(fol, text="فتح المجلد", command=lambda: open_folder(self._ensure_folder())).pack(side="left", padx=(6, 0))
-        ttk.Entry(fol, textvariable=self.folder, justify="left").pack(side="right", fill="x", expand=True)
-        ttk.Label(fol, text="مكان الحفظ: ").pack(side="right")
+            opts = {
+                "format": "bestaudio/best" if audio else a.get("formatId") or "bv*+ba/b",
+                "format_sort": ["res", "vcodec:h264", "acodec:m4a"],
+                "outtmpl": os.path.join(folder, tmpl),
+                "noplaylist": True, "quiet": True, "no_warnings": True, "noprogress": True,
+                "progress_hooks": [hook], "logger": Quiet(), "windowsfilenames": True,
+                "retries": 5, "fragment_retries": 5, "socket_timeout": 30,
+                "ffmpeg_location": os.path.dirname(ffbin()) if os.path.isabs(ffbin()) else None,
+            }
+            if audio:
+                opts["postprocessors"] = [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}]
+            else:
+                opts["merge_output_format"] = "mp4"
+            if a.get("referer"):
+                opts["http_headers"] = {"Referer": a["referer"]}
+            st, en = a.get("start") or -1, a.get("end") or -1
+            if en and en > 0:
+                opts["download_ranges"] = yt_dlp.utils.download_range_func(None, [(max(st, 0), en)])
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                path = ""
+                try:
+                    path = info["requested_downloads"][0]["filepath"]
+                except Exception:
+                    path = ydl.prepare_filename(info)
+                    if audio:
+                        path = os.path.splitext(path)[0] + ".mp3"
+            if audio and not os.path.exists(path):
+                path = os.path.splitext(path)[0] + ".mp3"
+            if not os.path.exists(path):
+                raise Err("unknown", "اكتمل التحميل لكن تعذّر العثور على الملف.")
+            emit("progress", {"id": jid, "percent": 100, "speed": "", "eta": 0, "stage": "saving"})
+            ALLOWED.add(os.path.abspath(path))
+            emit("done", {"id": jid, "uri": path, "name": os.path.basename(path), "size": os.path.getsize(path),
+                          "mime": "audio/mpeg" if audio else "video/mp4", "folder": os.path.dirname(path), "friendly": True})
+        except Err as e:
+            fail_event(jid, e)
+        except Exception as e:  # noqa
+            if ev.is_set():
+                fail_event(jid, Err("cancelled", "تم الإلغاء"))
+            else:
+                fail_event(jid, classify(str(e)))
+        finally:
+            CANCEL.pop(jid, None)
 
-        mid = ttk.Frame(self)
-        mid.pack(fill="both", expand=True, **pad)
-        cols = ("status", "pct", "url")
-        self.tree = ttk.Treeview(mid, columns=cols, show="headings", selectmode="extended")
-        self.tree.heading("url", text="الرابط", anchor="e")
-        self.tree.heading("pct", text="التقدم", anchor="center")
-        self.tree.heading("status", text="الحالة", anchor="center")
-        self.tree.column("url", width=420, anchor="e")
-        self.tree.column("pct", width=130, anchor="center")
-        self.tree.column("status", width=140, anchor="center")
-        sb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        sb.pack(side="left", fill="y")
-        self.tree.pack(side="right", fill="both", expand=True)
 
-        self.bar = ttk.Progressbar(self, maximum=100)
-        self.bar.pack(fill="x", padx=12, pady=(0, 4))
-        ttk.Label(self, textvariable=self.status, anchor="e", justify="right").pack(fill="x", padx=12)
+def m_cancel(a):
+    ev = CANCEL.get(a.get("id"))
+    if ev:
+        ev.set()
+    return {}
 
-        btns = ttk.Frame(self)
-        btns.pack(fill="x", padx=12, pady=10)
-        self.go = ttk.Button(btns, text="تحميل الكل", style="Accent.TButton", command=self.start)
-        self.go.pack(side="right")
-        self.stop = ttk.Button(btns, text="إيقاف", command=self.stop_all, state="disabled")
-        self.stop.pack(side="right", padx=6)
-        ttk.Button(btns, text="حذف المحدد", command=self.remove_sel).pack(side="left")
-        ttk.Button(btns, text="مسح الكل", command=self.clear_all).pack(side="left", padx=6)
 
-        ttk.Label(self, text="للاستخدام الشخصي على محتوى عام أو تملكه. لا يتجاوز أي حماية أو DRM.",
-                  foreground="#666").pack(pady=(0, 8))
+def m_pickVideos(a):
+    kind = a.get("kind", "video")
+    multiple = a.get("multiple", True)
+    import tkinter as tk
+    from tkinter import filedialog
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+    vids = "*." + " *.".join(sorted(VID_EXT))
+    imgs = "*." + " *.".join(sorted(IMG_EXT))
+    auds = "*." + " *.".join(sorted(AUD_EXT))
+    if kind == "audio":
+        types = [("ملفات صوت", auds), ("كل الملفات", "*.*")]
+    elif kind == "visual":
+        types = [("فيديو وصور", vids + " " + imgs), ("كل الملفات", "*.*")]
+    else:
+        types = [("فيديو", vids), ("كل الملفات", "*.*")]
+    try:
+        if multiple:
+            paths = list(filedialog.askopenfilenames(parent=root, title="اختر الملفات", filetypes=types))
+        else:
+            p = filedialog.askopenfilename(parent=root, title="اختر ملفاً", filetypes=types)
+            paths = [p] if p else []
+    finally:
+        root.destroy()
+    if not paths:
+        raise Err("cancelled", "لم يتم اختيار ملف.")
+    return {"files": [describe(p) for p in paths]}
 
-    # ---- القائمة
-    def paste(self):
-        try:
-            t = self.clipboard_get()
-        except tk.TclError:
-            t = ""
-        u = extract_url(t)
-        if not u:
-            self.status.set("الحافظة لا تحتوي على رابط. انسخ رابط الفيديو أولاً.")
-            return
-        self.url.set(u)
-        self.add_url()
 
-    def add_url(self):
-        u = extract_url(self.url.get()) or self.url.get().strip()
-        if not re.match(r"^https?://", u, re.I):
-            self.status.set("هذا ليس رابطاً صحيحاً. انسخ الرابط كاملاً (يبدأ بـ https://).")
-            return
-        if any(i["url"] == u and i["status"] != "تم" for i in self.items):
-            self.status.set("هذا الرابط موجود بالفعل في القائمة.")
-            return
-        iid = self.tree.insert("", "end", values=("في الانتظار", "", u))
-        self.items.append({"url": u, "status": "في الانتظار", "iid": iid})
-        self.url.set("")
-        self.status.set("تمت الإضافة. أضف المزيد أو اضغط «تحميل الكل».")
+def result_event(jid, path, audio):
+    ALLOWED.add(os.path.abspath(path))
+    emit("done", {"id": jid, "uri": path, "name": os.path.basename(path), "size": os.path.getsize(path),
+                  "mime": "audio/mpeg" if audio else "video/mp4", "folder": os.path.dirname(path), "friendly": True})
 
-    def _set(self, it, status=None, pct=None):
-        if status is not None:
-            it["status"] = status
-        cur = self.tree.item(it["iid"], "values")
-        self.tree.item(it["iid"], values=(it["status"] if status is None else status, cur[1] if pct is None else pct, cur[2]))
 
-    def remove_sel(self):
-        if self.busy:
-            return
-        for iid in self.tree.selection():
-            self.tree.delete(iid)
-            self.items = [i for i in self.items if i["iid"] != iid]
+def thread_job(fn):
+    def wrap(a):
+        jid = a["id"]
+        CANCEL[jid] = threading.Event()
 
-    def clear_all(self):
-        if self.busy:
-            return
-        for i in self.items:
-            self.tree.delete(i["iid"])
-        self.items = []
-        self.bar["value"] = 0
-        self.status.set("تم مسح القائمة.")
+        def run():
+            with SEM:
+                emit("started", {"id": jid})
+                try:
+                    fn(a, jid)
+                except Err as e:
+                    fail_event(jid, e)
+                except Exception as e:  # noqa
+                    fail_event(jid, Err("convert", "تعذّرت المعالجة.", str(e)))
+                finally:
+                    CANCEL.pop(jid, None)
+        threading.Thread(target=run, daemon=True).start()
+        return {"queued": True}
+    return wrap
 
-    def choose_folder(self):
-        d = filedialog.askdirectory(initialdir=self.folder.get() or None)
-        if d:
-            self.folder.set(d)
 
-    def _ensure_folder(self):
-        p = self.folder.get().strip() or default_folder()
-        try:
-            os.makedirs(p, exist_ok=True)
-        except Exception:
-            p = default_folder()
-            os.makedirs(p, exist_ok=True)
-        return p
-
-    # ---- التنفيذ
-    def start(self):
-        if self.busy:
-            return
-        todo = [i for i in self.items if i["status"] != "تم"]
-        if not todo:
-            self.status.set("لا توجد روابط للتحميل. أضف رابطاً أولاً.")
-            return
-        if self.url.get().strip():
-            self.add_url()
-            todo = [i for i in self.items if i["status"] != "تم"]
-        try:
-            folder = self._ensure_folder()
-        except Exception:
-            messagebox.showerror(APP_NAME, "تعذّر إنشاء مجلد الحفظ. اختر مجلداً آخر.")
-            return
-        qidx = [q[0] for q in QUALITIES].index(self.quality.get())
-        name = self.name.get() if len(todo) == 1 else ""
-        self.cancel.clear()
-        self.busy = True
-        self.go.configure(state="disabled")
-        self.stop.configure(state="normal")
-        threading.Thread(target=self._worker, args=(todo, folder, qidx, name), daemon=True).start()
-
-    def stop_all(self):
-        self.cancel.set()
-        self.status.set("جاري الإيقاف…")
-
-    def _worker(self, todo, folder, qidx, name):
-        ok = bad = 0
-        last = folder
-        for n, it in enumerate(todo, 1):
-            if self.cancel.is_set():
-                break
-            self.q.put(("item", it, "جاري التحميل", "0%"))
-            self.q.put(("msg", "جاري تحميل %d من %d…" % (n, len(todo))))
+def _local(a, jid):
+    src = a["uri"]
+    if not os.path.isfile(src):
+        raise Err("unavailable", "تعذّر فتح الملف. اختره من جديد.")
+    mode = a.get("mode", "cut")
+    audio = mode == "mp3"
+    start = a.get("start") or -1
+    start = start if start > 0 else 0.0
+    total = probe(src)["duration"]
+    length = total
+    if not audio and (a.get("end") or -1) > 0:
+        end = min(a["end"], total) if total else a["end"]
+        if total and start >= total:
+            raise Err("format", "وقت البداية بعد نهاية الفيديو.")
+        length = end - start
+    sext = ext_of(src) or "mp4"
+    ext = "mp3" if audio else ("mp4" if sext in ("mp4", "m4v", "mov", "3gp") else "mkv")
+    folder = out_dir(audio)
+    base = safe_name(a.get("title") or "") or safe_name(os.path.splitext(os.path.basename(src))[0]) or "ملف"
+    out = unique_path(folder, base, ext)
+    if audio:
+        run_ffmpeg(jid, ["-y", "-i", src, "-map", "0:a:0", "-vn", "-c:a", "libmp3lame", "-q:a", "2", "-map_metadata", "0", out], length)
+    else:
+        head = ["-y", "-ss", "%.3f" % start, "-i", src, "-t", "%.3f" % length, "-map", "0:v:0?", "-map", "0:a:0?"]
+        copy = head + ["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", out]
+        prec = head + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out]
+        if a.get("precise"):
             try:
-                path = download(it["url"], folder, qidx, name,
-                                lambda p, t, it=it: self.q.put(("prog", it, p, t)), self.cancel)
-                ok += 1
-                if path:
-                    last = os.path.dirname(path) or folder
-                self.q.put(("item", it, "تم", "100%"))
-            except Cancelled:
-                self.q.put(("item", it, "أُوقف", ""))
-                break
-            except Exception as e:  # noqa
-                if self.cancel.is_set():
-                    self.q.put(("item", it, "أُوقف", ""))
-                    break
-                bad += 1
-                self.q.put(("item", it, "فشل", ""))
-                self.q.put(("msg", friendly_error(str(e))))
-        self.q.put(("end", ok, bad, last))
+                run_ffmpeg(jid, prec, length)
+            except Err as e:
+                if e.code == "cancelled":
+                    raise
+                run_ffmpeg(jid, copy, length)
+        else:
+            run_ffmpeg(jid, copy, length)
+    if not os.path.exists(out) or os.path.getsize(out) == 0:
+        raise Err("convert", "لم يُنتج الملف. ربما صيغته غير مدعومة.")
+    result_event(jid, out, audio)
 
-    def _pump(self):
+
+def _mix(a, jid):
+    cfg = a["config"]
+    clips = cfg.get("clips") or []
+    if not clips:
+        raise Err("format", "أضف فيديو أو صورة واحدة على الأقل.")
+    keep = bool(cfg.get("keepOriginal", True))
+    vol = max(0.0, min(100.0, float(cfg.get("volume", 100)))) / 100.0
+    img_dur = max(1.0, min(30.0, float(cfg.get("imgDur", 3))))
+    asp = cfg.get("aspect", "v")
+    w, h = (1280, 720) if asp == "h" else (720, 1280) if asp == "v" else (720, 720)
+    music = cfg.get("music")
+    args = ["-y"]
+    filt, labels, total = [], "", 0.0
+    n = len(clips)
+    for i, c in enumerate(clips):
+        path = c["uri"]
+        if not os.path.isfile(path):
+            raise Err("unavailable", "تعذّر فتح أحد الملفات. اخترها من جديد.")
+        is_img = c.get("type") == "image"
+        pr = {"audio": False}
+        if is_img:
+            ln = img_dur
+            args += ["-loop", "1", "-framerate", "30", "-t", "%.3f" % ln, "-i", path]
+        else:
+            pr = probe(path)
+            full = pr["duration"]
+            st = c.get("start") or -1
+            st = st if st > 0 else 0.0
+            en = c.get("end") or -1
+            en = en if en > 0 and (full <= 0 or en < full) else full
+            ln = en - st if en > st else full
+            if ln <= 0:
+                raise Err("format", "تعذّر قراءة مدة أحد الفيديوهات.")
+            if st > 0:
+                args += ["-ss", "%.3f" % st]
+            args += ["-t", "%.3f" % ln, "-i", path]
+        total += ln
+        filt.append("[%d:v]scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p[v%d]" % (i, w, h, w, h, i))
+        labels += "[v%d]" % i
+        if keep:
+            if not is_img and pr["audio"]:
+                filt.append("[%d:a]aresample=44100,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a%d]" % (i, i))
+            else:
+                filt.append("anullsrc=r=44100:cl=stereo,atrim=0:%.3f,asetpts=PTS-STARTPTS[a%d]" % (ln, i))
+            labels += "[a%d]" % i
+    midx = -1
+    if music and music.get("uri"):
+        if not os.path.isfile(music["uri"]):
+            raise Err("unavailable", "تعذّر فتح ملف الموسيقى. اخترها من جديد.")
+        args += ["-stream_loop", "-1", "-i", music["uri"]]
+        midx = n
+    filt.append("%sconcat=n=%d:v=1:a=%d[v]%s" % (labels, n, 1 if keep else 0, "[a]" if keep else ""))
+    amap = None
+    if midx >= 0:
+        if keep:
+            filt.append("[%d:a]volume=%.2f,aresample=44100,aformat=channel_layouts=stereo[m]" % (midx, vol))
+            filt.append("[a][m]amix=inputs=2:duration=first:dropout_transition=0,volume=1.8[ao]")
+        else:
+            filt.append("[%d:a]volume=%.2f,aresample=44100,aformat=channel_layouts=stereo[ao]" % (midx, vol))
+        amap = "[ao]"
+    elif keep:
+        amap = "[a]"
+    folder = out_dir(False)
+    out = unique_path(folder, safe_name(a.get("title") or "") or "تركيب", "mp4")
+    base = args + ["-filter_complex", ";".join(filt), "-map", "[v]"] + (["-map", amap] if amap else [])
+    tail = (["-c:a", "aac", "-b:a", "160k"] if amap else []) + ["-t", "%.3f" % total, "-movflags", "+faststart", out]
+    x264 = base + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-r", "30"] + tail
+    mp4v = base + ["-c:v", "mpeg4", "-q:v", "4", "-pix_fmt", "yuv420p", "-r", "30"] + tail
+    try:
+        run_ffmpeg(jid, x264, total)
+    except Err as e:
+        if e.code == "cancelled":
+            raise
+        run_ffmpeg(jid, mp4v, total)
+    if not os.path.exists(out) or os.path.getsize(out) == 0:
+        raise Err("convert", "لم يُنتج الفيديو. ربما إحدى الصيغ غير مدعومة.")
+    result_event(jid, out, False)
+
+
+def m_makeStoryReady(a):
+    src = a["uri"]
+    pr = probe(src)
+    if 0 < pr["duration"] <= 59.9:
+        return {"unchanged": True}
+    base = safe_name(os.path.splitext(a.get("name") or os.path.basename(src))[0]) + " (ستوري)"
+    out = unique_path(os.path.dirname(src), base, "mp4")
+    jid = "story-" + secrets.token_hex(4)
+    CANCEL[jid] = threading.Event()
+    try:
+        run_ffmpeg(jid, ["-y", "-i", src, "-t", "59", "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", out], 59)
+    except Err:
+        raise Err("story_failed", "تعذّر تجهيز الفيديو للستوري.")
+    finally:
+        CANCEL.pop(jid, None)
+    ALLOWED.add(os.path.abspath(out))
+    return {"unchanged": False, "uri": out, "name": os.path.basename(out), "size": os.path.getsize(out),
+            "mime": "video/mp4", "folder": os.path.dirname(out)}
+
+
+def m_openFile(a):
+    p = a.get("uri", "")
+    if not os.path.exists(p):
+        raise Err("open_failed", "تعذّر فتح الملف. ربما تم حذفه.")
+    try:
+        if os.name == "nt":
+            os.startfile(p)  # noqa
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", p])
+        else:
+            subprocess.Popen(["xdg-open", p])
+    except Exception:
+        raise Err("no_app", "لا يوجد تطبيق لفتح هذا الملف.")
+    return {}
+
+
+def m_shareFile(a):
+    p = a.get("uri", "")
+    try:
+        if os.name == "nt":
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(p)])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(p)])
+    except Exception:
+        raise Err("share_failed", "تعذّر فتح المجلد.")
+    return {}
+
+
+def m_deleteFile(a):
+    try:
+        os.remove(a.get("uri", ""))
+        return {"deleted": True}
+    except OSError:
+        return {"deleted": False}
+
+
+METHODS = {
+    "appInfo": m_appInfo, "getActive": m_getActive, "ensurePermissions": m_ensurePermissions, "clearWebCache": m_clearWebCache,
+    "loginStatus": m_loginStatus, "logout": m_logout, "checkAppUpdate": m_checkAppUpdate, "updateEngine": m_updateEngine,
+    "analyze": m_analyze, "download": m_download, "cancel": m_cancel, "pickVideos": m_pickVideos,
+    "localProcess": thread_job(_local), "localMix": thread_job(_mix), "makeStoryReady": m_makeStoryReady,
+    "openFile": m_openFile, "shareFile": m_shareFile, "deleteFile": m_deleteFile,
+    "sniff": unsupported("التقاط الفيديو من الصفحات متاح في تطبيق الهاتف. جرّب لصق رابط الفيديو مباشرة."),
+    "openLogin": unsupported("تسجيل الدخول متاح في تطبيق الهاتف فقط."),
+    "downloadAndInstallApk": unsupported("تحديث التطبيق: حمّل أحدث نسخة من صفحة التنزيل."),
+}
+
+
+# ------------------------------------------------------------------ السيرفر المحلي
+TOKEN = secrets.token_urlsafe(24)
+ROOT = None
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _host_ok(self):
+        h = (self.headers.get("Host") or "").split(":")[0]
+        return h in ("127.0.0.1", "localhost")
+
+    def _send(self, code, body=b"", ctype="application/json; charset=utf-8", extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, b"forbidden", "text/plain")
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        path = urllib.parse.unquote(u.path)
+        if path == "/api/ping":
+            LAST_PING[0] = time.time()
+            return self._json({"ok": True, "app": "manzel"})
+        if path == "/api/events":
+            if q.get("k", [""])[0] != TOKEN:
+                return self._send(403, b"{}")
+            since = int(q.get("since", ["0"])[0])
+            end = time.time() + 20
+            with COND:
+                while SEQ <= since and time.time() < end:
+                    COND.wait(timeout=max(0.1, end - time.time()))
+                out = [{"n": n, "ev": ev, "data": d} for (n, ev, d) in EVENTS if n > since]
+                seq = SEQ
+            return self._json({"seq": seq, "events": out})
+        if path == "/file":
+            return self._file(q)
+        if path in ("/", "/index.html"):
+            html = open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
+            inj = '<script>window.MANZEL_DESKTOP=1;window.MANZEL_TOKEN=%s;</script>' % json.dumps(TOKEN)
+            html = html.replace("<head>", "<head>" + inj, 1)
+            return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        fp = os.path.abspath(os.path.join(ROOT, path.lstrip("/")))
+        if not fp.startswith(ROOT + os.sep) or not os.path.isfile(fp):
+            return self._send(404, b"not found", "text/plain")
+        ct = mimetypes.guess_type(fp)[0] or "application/octet-stream"
+        if fp.endswith(".js"):
+            ct = "text/javascript; charset=utf-8"
+        elif fp.endswith(".css"):
+            ct = "text/css; charset=utf-8"
+        with open(fp, "rb") as f:
+            self._send(200, f.read(), ct)
+
+    do_HEAD = do_GET
+
+    def _file(self, q):
+        if q.get("k", [""])[0] != TOKEN:
+            return self._send(403, b"forbidden", "text/plain")
+        p = os.path.abspath(q.get("p", [""])[0])
+        if p not in ALLOWED or not os.path.isfile(p):
+            return self._send(404, b"not found", "text/plain")
+        size = os.path.getsize(p)
+        ct = mimetypes.guess_type(p)[0] or "application/octet-stream"
+        rng = self.headers.get("Range")
+        start, end, code = 0, size - 1, 200
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)", rng)
+            if m:
+                if m.group(1):
+                    start = int(m.group(1))
+                    end = int(m.group(2)) if m.group(2) else size - 1
+                elif m.group(2):
+                    start = max(0, size - int(m.group(2)))
+                end = min(end, size - 1)
+                code = 206
+        length = max(0, end - start + 1)
+        self.send_response(code)
+        self.send_header("Content-Type", ct)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        if self.command == "HEAD":
+            return
         try:
-            while True:
-                m = self.q.get_nowait()
-                k = m[0]
-                if k == "item":
-                    self._set(m[1], m[2], m[3])
-                elif k == "prog":
-                    self.bar["value"] = m[2]
-                    self._set(m[1], None, m[3])
-                elif k == "msg":
-                    self.status.set(m[1])
-                elif k == "end":
-                    self.busy = False
-                    self.go.configure(state="normal")
-                    self.stop.configure(state="disabled")
-                    self.bar["value"] = 0
-                    ok, bad = m[1], m[2]
-                    if ok and not bad:
-                        self.status.set("اكتمل: تم حفظ %d في %s" % (ok, m[3]))
-                    elif ok or bad:
-                        self.status.set("نجح %d وفشل %d. راجع الحالة في القائمة." % (ok, bad))
-                    else:
-                        self.status.set("لم يتم تحميل شيء.")
-                    if ok:
-                        if messagebox.askyesno(APP_NAME, "تم التحميل. فتح المجلد؟"):
-                            open_folder(m[3])
-        except queue.Empty:
+            with open(p, "rb") as f:
+                f.seek(start)
+                left = length
+                while left > 0:
+                    chunk = f.read(min(262144, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionError, OSError):
             pass
-        self.after(100, self._pump)
+
+    def do_POST(self):
+        if not self._host_ok() or self.headers.get("X-Token") != TOKEN:
+            return self._send(403, b"{}")
+        m = re.match(r"^/api/([A-Za-z]+)$", self.path)
+        if not m or m.group(1) not in METHODS:
+            return self._json({"ok": False, "code": "unknown", "message": "غير مدعوم"}, 404)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            args = json.loads(self.rfile.read(n) or b"{}")
+            res = METHODS[m.group(1)](args)
+            self._json({"ok": True, "data": res})
+        except Err as e:
+            self._json({"ok": False, "code": e.code, "message": e.message, "detail": e.detail})
+        except Exception as e:  # noqa
+            c = classify(str(e))
+            self._json({"ok": False, "code": c.code, "message": c.message, "detail": str(e)[-300:]})
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+def already_running(port):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/ping" % port, timeout=2) as r:
+            return json.loads(r.read()).get("app") == "manzel"
+    except Exception:
+        return False
+
+
+def find_browser():
+    pf = [os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")]
+    rel = [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe", r"BraveSoftware\Brave-Browser\Application\brave.exe"]
+    for r in rel:
+        for b in pf:
+            if b and os.path.isfile(os.path.join(b, r)):
+                return os.path.join(b, r)
+    for n in ("msedge", "google-chrome", "chromium", "chrome"):
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
+def open_window(url):
+    b = find_browser()
+    if b:
+        prof = os.path.join(data_dir(), "profile")
+        try:
+            return subprocess.Popen([b, "--app=" + url, "--user-data-dir=" + prof, "--window-size=540,920",
+                                     "--no-first-run", "--no-default-browser-check"])
+        except Exception:
+            pass
+    import webbrowser
+    webbrowser.open(url)
+    return None
 
 
 def main():
-    if os.name == "nt":
-        try:
-            import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
-            pass
-    App().mainloop()
+    global ROOT
+    ROOT = web_root()
+    try:
+        srv = Server(("127.0.0.1", PORT), H)
+    except OSError:
+        if already_running(PORT):
+            open_window("http://127.0.0.1:%d/" % PORT)
+            return
+        srv = Server(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    t0 = time.time()
+    proc = open_window("http://127.0.0.1:%d/" % port)
+    handoff = False
+    while True:
+        time.sleep(1.5)
+        now = time.time()
+        if proc is not None and proc.poll() is not None:
+            if now - t0 > 10 and not handoff:
+                break  # أُغلقت النافذة
+            handoff = True
+        stale = now - LAST_PING[0]
+        if (handoff or proc is None) and stale > 90 and now - t0 > 30:
+            break
+    os._exit(0)
 
 
 if __name__ == "__main__":
