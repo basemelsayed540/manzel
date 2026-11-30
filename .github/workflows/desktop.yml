@@ -33,6 +33,11 @@ jobs:
           unzip -q ff.zip
           cp ffmpeg-master-latest-win64-gpl/bin/ffmpeg.exe desktop/ffmpeg.exe
           ls -la desktop
+      - name: Stamp version
+        shell: bash
+        run: |
+          printf 'CODE = %s\nNAME = "1.1.%s"\n' "${{ github.run_number }}" "${{ github.run_number }}" > desktop/build_info.py
+          cat desktop/build_info.py
       - name: Build exe
         shell: bash
         run: |
@@ -46,7 +51,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          printf '{"versionCode": %s, "versionName": "1.1.%s", "notes": "تحسينات وإصلاحات"}' "${{ github.run_number }}" "${{ github.run_number }}" > version.json
           gh release delete latest-desktop --yes --cleanup-tag || true
-          gh release create latest-desktop desktop/dist/Manzel-PC.exe \
+          gh release create latest-desktop desktop/dist/Manzel-PC.exe version.json \
             --title "منزّل للكمبيوتر (Windows)" \
             --notes "ملف واحد Manzel-PC.exe. حمّله وافتحه مباشرة بدون أي تثبيت."

@@ -27,7 +27,13 @@ if sys.stderr is None:
 
 import yt_dlp  # noqa: E402
 
-APP_VERSION = "1.1.0"
+try:
+    import build_info  # يُولَّد أثناء البناء (رقم الإصدار)
+    APP_CODE, APP_VERSION = int(build_info.CODE), str(build_info.NAME)
+except Exception:  # تشغيل من المصدر
+    APP_CODE, APP_VERSION = 0, "dev"
+REPO = "basemelsayed540/manzel"
+BROWSER = [None]
 PORT = 47821
 NOWIN = 0x08000000 if os.name == "nt" else 0
 IMG_EXT = {"jpg", "jpeg", "png", "webp", "bmp", "gif", "heic"}
@@ -213,8 +219,8 @@ def describe(path):
 
 # ------------------------------------------------------------------ الطرق (نفس واجهة تطبيق الهاتف)
 def m_appInfo(a):
-    return {"engineVersion": yt_dlp.version.__version__, "appVersionName": APP_VERSION, "appVersionCode": 10100,
-            "sdk": 0, "updaterConfigured": False}
+    return {"engineVersion": yt_dlp.version.__version__, "appVersionName": APP_VERSION, "appVersionCode": APP_CODE,
+            "sdk": 0, "updaterConfigured": bool(getattr(sys, "frozen", False))}
 
 
 def m_getActive(a):
@@ -237,8 +243,87 @@ def m_logout(a):
     return {}
 
 
+def fetch_remote():
+    url = "https://github.com/%s/releases/download/latest-desktop/version.json?t=%d" % (REPO, int(time.time()))
+    with urllib.request.urlopen(url, timeout=15) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
 def m_checkAppUpdate(a):
-    return {"available": False, "configured": False, "currentCode": 10100, "currentName": APP_VERSION}
+    o = {"currentCode": APP_CODE, "currentName": APP_VERSION, "configured": bool(getattr(sys, "frozen", False))}
+    if not o["configured"]:
+        o["available"] = False
+        return o
+    try:
+        r = fetch_remote()
+        o.update({"available": int(r["versionCode"]) > APP_CODE, "versionCode": int(r["versionCode"]),
+                  "versionName": r.get("versionName", ""), "notes": r.get("notes", "")})
+    except Exception:
+        o.update({"available": False, "error": True})
+    return o
+
+
+def m_downloadAndInstallApk(a):
+    if not getattr(sys, "frozen", False):
+        raise Err("update", "التحديث التلقائي يعمل في نسخة exe فقط.")
+    try:
+        r = fetch_remote()
+    except Exception:
+        raise Err("network", "تعذّر الوصول لمعلومات التحديث. تأكد من الاتصال بالإنترنت.")
+    if int(r["versionCode"]) <= APP_CODE:
+        return {"status": "uptodate"}
+    exe = sys.executable
+    new, old = exe + ".new", exe + ".old"
+    url = "https://github.com/%s/releases/download/latest-desktop/Manzel-PC.exe" % REPO
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp, open(new, "wb") as f:
+            total = int(resp.headers.get("Content-Length") or 0)
+            got, last = 0, 0
+            while True:
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if total and time.time() - last > 0.3:
+                    last = time.time()
+                    emit("apkProgress", {"percent": got * 100.0 / total})
+        with open(new, "rb") as f:
+            ok = f.read(2) == b"MZ"
+        if not ok or os.path.getsize(new) < 10_000_000:
+            raise OSError("bad file")
+    except Exception:
+        try:
+            os.remove(new)
+        except OSError:
+            pass
+        raise Err("network", "تعذّر تحميل التحديث. تأكد من الاتصال بالإنترنت وأعد المحاولة.")
+    try:
+        if os.path.exists(old):
+            os.remove(old)
+        os.replace(exe, old)  # ويندوز يسمح بإعادة تسمية الملف أثناء تشغيله
+        os.replace(new, exe)
+    except Exception:
+        try:
+            if os.path.exists(old) and not os.path.exists(exe):
+                os.replace(old, exe)
+        except Exception:
+            pass
+        raise Err("update", "تعذّر استبدال البرنامج. أغلقه وحمّل النسخة الجديدة من صفحة التنزيل.")
+    emit("apkProgress", {"percent": 100})
+
+    def relaunch():
+        time.sleep(1.2)
+        try:
+            subprocess.Popen('cmd /c ping -n 3 127.0.0.1 >nul & start "" "%s"' % exe, shell=True, creationflags=NOWIN)
+            if BROWSER[0] is not None:
+                BROWSER[0].terminate()
+        except Exception:
+            pass
+        time.sleep(0.5)
+        os._exit(0)
+    threading.Thread(target=relaunch, daemon=True).start()
+    return {"status": "installing"}
 
 
 def m_updateEngine(a):
@@ -611,7 +696,7 @@ METHODS = {
     "openFile": m_openFile, "shareFile": m_shareFile, "deleteFile": m_deleteFile,
     "sniff": unsupported("التقاط الفيديو من الصفحات متاح في تطبيق الهاتف. جرّب لصق رابط الفيديو مباشرة."),
     "openLogin": unsupported("تسجيل الدخول متاح في تطبيق الهاتف فقط."),
-    "downloadAndInstallApk": unsupported("تحديث التطبيق: حمّل أحدث نسخة من صفحة التنزيل."),
+    "downloadAndInstallApk": m_downloadAndInstallApk,
 }
 
 
@@ -789,6 +874,11 @@ def open_window(url):
 def main():
     global ROOT
     ROOT = web_root()
+    for suffix in (".old", ".new"):  # تنظيف بقايا التحديث السابق
+        try:
+            os.remove(sys.executable + suffix)
+        except OSError:
+            pass
     try:
         srv = Server(("127.0.0.1", PORT), H)
     except OSError:
@@ -800,6 +890,7 @@ def main():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     t0 = time.time()
     proc = open_window("http://127.0.0.1:%d/" % port)
+    BROWSER[0] = proc
     handoff = False
     while True:
         time.sleep(1.5)
