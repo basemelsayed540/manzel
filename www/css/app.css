@@ -419,3 +419,13 @@ body.has-banner .panels { padding-top: calc(var(--top-h) + var(--safe-t) + 66px)
 .mixinfo { margin-top: 8px; font-size: 13px; color: var(--muted); }
 
 .panel[data-p="mix"] .addrow, .panel[data-p="mix"] .all { display: none !important; }
+
+/* قص جزء من رابط */
+.dlcut { display: none; margin-top: 8px; }
+.row[data-mode="dl"][data-state="ready"][data-info="1"] .dlcut { display: block; }
+.dlcutbtn { width: 100%; min-height: 46px; }
+.dlcutbtn svg { width: 20px; height: 20px; }
+.dlcutinfo { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 8px 12px; border-radius: 12px; font-size: 14px; background: color-mix(in srgb, var(--accent) 12%, var(--card)); }
+.dlcutinfo[hidden] { display: none; }
+.dlcutinfo .dci { flex: 1; min-width: 0; }
+.row[data-mode="dl"] .preview { cursor: pointer; }

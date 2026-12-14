@@ -3,7 +3,7 @@
   'use strict';
 
   var WEB_VERSION = window.MANZEL_WEB_VERSION || 'dev';
-  var ROWS_PER_TAB = 5;
+  var ROWS_PER_TAB = 1;
   var MAX_ROWS = 20;
   var HISTORY_MAX = 50;
   var DEFAULT_FILES = ['index.html', 'css/app.css', 'css/fonts.css', 'js/version.js', 'js/native.js', 'js/app.js', 'version.json'];
@@ -204,6 +204,8 @@
       '<div class="preview"><div class="thumb">' + I.film + '<img alt="" referrerpolicy="no-referrer" hidden><span class="dur" hidden></span></div>' +
       '<div class="meta"><div class="title"></div><div class="sub"></div></div></div>' +
       '<div class="namefield"><input type="text" class="nm" maxlength="80" autocomplete="off" placeholder="اسم الملف (اختياري)" aria-label="اسم الملف"></div>' +
+      '<div class="dlcut"><button type="button" class="btn dlcutbtn">' + I.cut + '<span>قص جزء من الفيديو (اختياري)</span></button>' +
+      '<div class="dlcutinfo" hidden><span class="dci"></span><button type="button" class="icon-btn dlcutclr" aria-label="إلغاء القص">' + I.x + '</button></div></div>' +
       '<div class="mixbox"></div>' +
       '<div class="cutfield"><div class="cutrow"><label>من<input type="text" class="cs" inputmode="text" autocomplete="off" placeholder="0:00" aria-label="بداية القص"></label>' +
       '<label>إلى<input type="text" class="ce" inputmode="text" autocomplete="off" placeholder="نهاية" aria-label="نهاية القص"></label></div><button type="button" class="btn trimedit">' + I.film + '<span>فتح محرر القص ومعاينة الفيديو</span></button><div class="cutinfo"></div>' +
@@ -258,7 +260,12 @@
     r.q('.rm').addEventListener('click', function () { removeRow(r); });
     r.q('.pick').addEventListener('click', function () { pickFiles(r); });
     r.q('.trimedit').addEventListener('click', function () { openTrim(r); });
-    r.q('.preview').addEventListener('click', function () { if (r.p.mode === 'cut' && r.info && r.info.local) openTrim(r); });
+    r.q('.dlcutbtn').addEventListener('click', function () { openTrim(r); });
+    r.q('.dlcutclr').addEventListener('click', function () { r.cutStart = ''; r.cutEnd = ''; setState(r, r.state); });
+    r.q('.preview').addEventListener('click', function () {
+      if (!r.info) return;
+      if ((r.p.mode === 'cut' && r.info.local) || (r.p.mode === 'dl' && !r.info.local && r.state === 'ready')) openTrim(r);
+    });
     r.q('.clear3').addEventListener('click', function () { resetRow(r); });
     r.q('.precise').addEventListener('click', function () { r.precise = !r.precise; r.q('.precise').setAttribute('aria-checked', String(r.precise)); persistRows(); });
     r.csInput.addEventListener('input', function () { r.cutStart = r.csInput.value; updateCutInfo(r); persistRows(); });
@@ -314,6 +321,15 @@
     box.textContent = c.error ? c.error : (c.whole ? 'لم تحدد جزءاً بعد — اكتب البداية أو النهاية.' : 'طول المقطع: ' + (fmtDur(c.len) || '0:01') + ' (من ' + (fmtDur(c.start) || '0:00') + ' إلى ' + fmtDur(c.end) + ')');
   }
 
+  function updateDlCut(r) {
+    if (r.p.mode !== 'dl') return;
+    var box = r.q('.dlcutinfo'), c = (r.info && !r.info.local && (r.cutStart || r.cutEnd)) ? cutRange(r) : null;
+    var show = !!(c && !c.error && !c.whole);
+    box.hidden = !show;
+    r.q('.dlcutbtn span').textContent = show ? 'تعديل المقطع' : 'قص جزء من الفيديو (اختياري)';
+    if (show) r.q('.dci').textContent = 'سيُحمَّل المقطع فقط: ' + (fmtDur(c.start) || '0:00') + ' ← ' + fmtDur(c.end) + ' (' + (fmtDur(c.len) || '0:01') + ')';
+  }
+
   function render(r) {
     var s = r.el, st = r.state;
     s.setAttribute('data-state', st);
@@ -346,6 +362,8 @@
       r.q('.sub').textContent = st === 'analyzing' ? 'يتم جلب العنوان والصورة والمدة' : '';
       img.hidden = true; dur.hidden = true;
     }
+
+    updateDlCut(r);
 
     // الجودة
     var q = currentQ(r);
@@ -465,6 +483,11 @@
     if (!r.url) { if (announce) toast('error', 'ألصق رابط الفيديو أولاً.'); return; }
     if (!r.info) { r.autoStart = true; r.err = null; analyzeRow(r); return; }
     var cut = null;
+    if (r.p.mode === 'dl' && (r.cutStart || r.cutEnd)) {
+      var dc = cutRange(r);
+      if (dc.error) return toast('error', dc.error);
+      cut = dc.whole ? null : dc;
+    }
     if (r.p.mode === 'cut') {
       cut = cutRange(r);
       if (cut.error) return toast('error', cut.error);
@@ -504,7 +527,8 @@
   function openTrim(r) {
     if (!r.url || !r.info) return;
     var a = parseTime(r.cutStart), b = parseTime(r.cutEnd);
-    Native.call('openTrimmer', { uri: r.url, start: isNaN(a) || a == null ? -1 : a, end: isNaN(b) || b == null ? -1 : b }).then(function (res) {
+    var remote = r.p.mode === 'dl' && !r.info.local;
+    Native.call('openTrimmer', { uri: remote ? (r.info.previewUrl || '') : r.url, duration: r.info.duration || 0, start: isNaN(a) || a == null ? -1 : a, end: isNaN(b) || b == null ? -1 : b }).then(function (res) {
       r.cutStart = String(Math.round(res.start * 10) / 10); r.cutEnd = String(Math.round(res.end * 10) / 10);
       setState(r, r.state); updateCutInfo(r); persistRows();
     }, function (e) {
@@ -895,7 +919,7 @@
       var panel = el('section', 'panel'); panel.id = 'panel-' + p.id; panel.setAttribute('data-p', p.id);
       panel.setAttribute('role', 'tabpanel');
       var bar = el('div', 'panel-bar');
-      bar.innerHTML = '<div class="panel-title">' + p.icon + '<div>' + p.name + '<span class="panel-sub">' + (p.sub || (ROWS_PER_TAB + ' روابط في نفس الوقت')) + '</span></div></div>' +
+      bar.innerHTML = '<div class="panel-title">' + p.icon + '<div>' + p.name + '<span class="panel-sub">' + (p.sub || 'ملف واحد') + '</span></div></div>' +
         '<div class="bar-actions"><button type="button" class="icon-btn clearall" aria-label="مسح كل المربعات" title="مسح الكل">' + I.x + '</button>' +
         '<button type="button" class="btn primary sm all">' + I.down + '<span>' + (p.mode === 'cut' ? 'قص الكل' : p.mode === 'mix' ? 'تركيب' : p.mode === 'mp3' ? 'تحويل الكل' : 'تحميل الكل') + '</span></button></div>';
       $('.all', bar).addEventListener('click', function () { downloadAll(p); });
@@ -907,7 +931,11 @@
       panels.appendChild(panel);
       var count = p.mode === 'dl' ? ROWS_PER_TAB : 1;
       for (var i = 1; i <= count; i++) addRow(p, i, true);
-      if (p.mode === 'dl') (extra[p.id] || []).forEach(function (n) { if (n > ROWS_PER_TAB) addRow(p, n, true); });
+      if (p.mode === 'dl') {
+        var nums = (extra[p.id] || []).slice(), sv = lsGet('manzel.rows', {});
+        Object.keys(sv).forEach(function (k) { var m = k.match(/^(.+)-(\d+)$/); if (m && m[1] === p.id) nums.push(+m[2]); });
+        nums.filter(function (n, i) { return n > ROWS_PER_TAB && nums.indexOf(n) === i; }).sort(function (a, b) { return a - b; }).forEach(function (n) { addRow(p, n, true); });
+      }
 
       var tb = el('button', 'tab'); tb.type = 'button'; tb.id = 'tab-' + p.id; tb.setAttribute('role', 'tab'); tb.setAttribute('data-p', p.id);
       tb.setAttribute('aria-controls', 'panel-' + p.id);

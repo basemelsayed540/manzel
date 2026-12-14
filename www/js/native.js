@@ -48,7 +48,7 @@
             '.trim-done{width:100%;max-width:520px;min-height:52px;border:0;border-radius:14px;background:var(--accent,#C2410C);color:#fff;font:inherit;font-size:16px;font-weight:700;cursor:pointer}';
           document.head.appendChild(st);
         }
-        var src = '/file?p=' + encodeURIComponent(a.uri) + '&k=' + encodeURIComponent(TOKEN);
+        var src = !a.uri ? '' : (/^https?:\/\//i.test(a.uri) ? a.uri : '/file?p=' + encodeURIComponent(a.uri) + '&k=' + encodeURIComponent(TOKEN));
         var ov = document.createElement('div'); ov.className = 'trim-ov'; ov.setAttribute('dir', 'rtl');
         ov.innerHTML = '<div class="trim-top"><button type="button" class="tc">إلغاء</button><b>قص الفيديو</b><span style="width:64px"></span></div>' +
           '<video playsinline preload="auto"></video><div class="trim-info"></div>' +
@@ -72,16 +72,22 @@
         }
         function close() { clearInterval(tick); try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} ov.remove(); }
         function fail(msg) { close(); var e = new Error(msg); e.code = 'unknown'; reject(e); }
-        v.addEventListener('error', function () { fail('تعذّرت معاينة هذا الفيديو.'); });
-        v.addEventListener('loadedmetadata', function () {
-          D = v.duration || 0; if (!D || !isFinite(D)) return fail('تعذّر قراءة الفيديو.');
+        var noPrev = false;
+        function init(dur, withVideo) {
+          D = dur; if (!D || !isFinite(D)) return fail('تعذّر قراءة مدة الفيديو.');
           var s = a.start > 0 ? a.start : 0, e = a.end > s ? Math.min(a.end, D) : (D > 60 ? 60 : D);
-          S = s; E = e; ready = true; layout(); v.currentTime = S; v.play().catch(function () {});
-          thumbs();
+          S = s; E = e; ready = true; layout();
+          if (withVideo) { v.currentTime = S; v.play().catch(function () {}); thumbs(); }
+          else { noPrev = true; v.style.display = 'none'; var n = document.createElement('div'); n.style.cssText = 'flex:1;display:grid;place-items:center;color:#aaa;padding:20px;text-align:center'; n.textContent = 'المعاينة غير متاحة لهذا الرابط. حدّد المقطع بالمقبضين وسيُحمَّل هذا الجزء فقط.'; v.parentNode.insertBefore(n, v); }
+        }
+        v.addEventListener('error', function () { if (!ready && a.duration > 0) init(a.duration, false); else if (!ready) fail('تعذّرت معاينة هذا الفيديو.'); });
+        v.addEventListener('loadedmetadata', function () {
+          var d = (v.duration && isFinite(v.duration)) ? v.duration : (a.duration || 0);
+          init(d, true);
         });
-        v.src = src;
+        if (src) v.src = src; else if (a.duration > 0) init(a.duration, false); else fail('تعذّر قراءة مدة الفيديو.');
         var tick = setInterval(function () {
-          if (!ready || drag) return;
+          if (!ready || drag || noPrev) return;
           if (v.currentTime >= E || v.currentTime < S - 0.3) v.currentTime = S;
           var hd = $('.trim-head'); if (v.currentTime >= S && v.currentTime <= E) { hd.style.display = ''; hd.style.left = pos(v.currentTime) + 'px'; } else hd.style.display = 'none';
         }, 50);
@@ -111,11 +117,11 @@
         function move(ev) {
           if (!drag) return;
           var t = clamp(ev.clientX);
-          if (drag === 's') { t = Math.min(t, E - minLen()); if (maxLen && E - t > maxLen) t = E - maxLen; S = Math.max(0, t); v.currentTime = S; }
-          else { t = Math.max(t, S + minLen()); if (maxLen && t - S > maxLen) t = S + maxLen; E = Math.min(D, t); v.currentTime = E; }
+          if (drag === 's') { t = Math.min(t, E - minLen()); if (maxLen && E - t > maxLen) t = E - maxLen; S = Math.max(0, t); if (!noPrev) v.currentTime = S; }
+          else { t = Math.max(t, S + minLen()); if (maxLen && t - S > maxLen) t = S + maxLen; E = Math.min(D, t); if (!noPrev) v.currentTime = E; }
           layout();
         }
-        function up() { if (!drag) return; drag = null; v.currentTime = S; v.play().catch(function () {}); }
+        function up() { if (!drag) return; drag = null; if (noPrev) return; v.currentTime = S; v.play().catch(function () {}); }
         $('.story').addEventListener('change', function () {
           maxLen = this.checked ? 60 : 0;
           if (maxLen && E - S > maxLen) { E = Math.min(S + maxLen, D); layout(); }

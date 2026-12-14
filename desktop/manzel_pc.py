@@ -356,7 +356,25 @@ def m_analyze(a):
             q.append({"id": str(h), "label": str(h), "detail": "%dp" % h,
                       "fid": "bv*[height<=%d]+ba/b[height<=%d]/b" % (h, h), "recode": False, "size": 0})
     q.append({"id": "audio", "label": "صوت فقط MP3", "detail": "", "fid": "audio", "recode": False, "size": 0})
-    return {"title": info.get("title") or "فيديو", "thumbnail": info.get("thumbnail") or "",
+    prev, best = "", -100000
+    for f in info.get("formats") or []:
+        u = f.get("url") or ""
+        if not u or f.get("protocol") not in ("https", "http"):
+            continue
+        if (f.get("vcodec") or "none") == "none" or (f.get("acodec") or "none") == "none":
+            continue
+        ext = (f.get("ext") or "").lower()
+        if ext not in ("mp4", "webm", "m4v"):
+            continue
+        h = f.get("height") or 0
+        sc = (1000 + h if 0 < h <= 480 else 1000 - h) + (5 if ext == "mp4" else 0)
+        if sc > best:
+            best, prev = sc, u
+    if not prev and not info.get("formats"):
+        u = info.get("url") or ""
+        if u.startswith("http") and ".m3u8" not in u:
+            prev = u
+    return {"title": info.get("title") or "فيديو", "thumbnail": info.get("thumbnail") or "", "previewUrl": prev,
             "duration": info.get("duration") or 0, "uploader": info.get("uploader") or info.get("channel") or "",
             "extractor": info.get("extractor_key") or "", "qualities": q}
 

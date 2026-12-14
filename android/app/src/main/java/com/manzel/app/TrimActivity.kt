@@ -32,6 +32,7 @@ class TrimActivity : Activity() {
     private var prepared = false
     private var dragging = false
     private var durationMs = 0L
+    private var hasPreview = true
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -59,16 +60,22 @@ class TrimActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val uri = Uri.parse(intent.getStringExtra("uri") ?: "")
-        val r = MediaMetadataRetriever()
-        try {
-            r.setDataSource(this, uri)
-            durationMs = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-        } catch (e: Exception) {
-            durationMs = 0L
-        } finally {
-            try { r.release() } catch (e: Exception) { }
+val uriStr = intent.getStringExtra("uri") ?: ""
+        hasPreview = uriStr.isNotEmpty()
+        val uri = Uri.parse(uriStr)
+        val isHttp = uriStr.startsWith("http", ignoreCase = true)
+        if (hasPreview) {
+            val r = MediaMetadataRetriever()
+            try {
+                if (isHttp) r.setDataSource(uriStr, HashMap<String, String>()) else r.setDataSource(this, uri)
+                durationMs = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            } catch (e: Exception) {
+                durationMs = 0L
+            } finally {
+                try { r.release() } catch (e: Exception) { }
+            }
         }
+        if (durationMs <= 0L) durationMs = (intent.getDoubleExtra("duration", 0.0) * 1000).toLong()
         if (durationMs <= 0L) {
             Toast.makeText(this, "تعذّر قراءة الفيديو.", Toast.LENGTH_LONG).show()
             setResult(RESULT_CANCELED)
@@ -157,7 +164,7 @@ class TrimActivity : Activity() {
         refreshInfo()
 
         // المعاينة والتشغيل
-        video.setVideoURI(uri)
+        if (hasPreview) video.setVideoURI(uri)
         video.setOnPreparedListener {
             prepared = true
             video.seekTo(bar.startMs.toInt())
@@ -218,10 +225,13 @@ class TrimActivity : Activity() {
         }
 
         // الصور المصغّرة
-        Thread {
+        if (!hasPreview) {
+            Toast.makeText(this, "المعاينة غير متاحة لهذا الرابط. حدّد المقطع بالمقبضين وسيُحمَّل هذا الجزء فقط.", Toast.LENGTH_LONG).show()
+        }
+        if (hasPreview) Thread {
             val mr = MediaMetadataRetriever()
             try {
-                mr.setDataSource(this, uri)
+                if (isHttp) mr.setDataSource(uriStr, HashMap<String, String>()) else mr.setDataSource(this, uri)
                 for (i in 0 until n) {
                     val tUs = durationMs * (2 * i + 1) / (2 * n) * 1000
                     val bmp = mr.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: continue

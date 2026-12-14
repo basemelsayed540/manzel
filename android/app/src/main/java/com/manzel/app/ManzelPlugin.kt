@@ -355,9 +355,10 @@ class ManzelPlugin : Plugin() {
 
     @PluginMethod
     fun openTrimmer(call: PluginCall) {
-        val uri = call.getString("uri") ?: return call.reject("الملف مفقود", "bad_request")
+        val uri = call.getString("uri") ?: ""
         val intent = Intent(context, TrimActivity::class.java)
             .putExtra("uri", uri)
+            .putExtra("duration", call.getDouble("duration") ?: 0.0)
             .putExtra("start", call.getDouble("start") ?: -1.0)
             .putExtra("end", call.getDouble("end") ?: -1.0)
         startActivityForResult(call, intent, "trimResult")

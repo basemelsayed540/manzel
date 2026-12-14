@@ -243,6 +243,26 @@ object Engine {
                 .put("size", if (duration > 0) (duration * 20000).toLong() else 0L)
         )
 
+        // رابط معاينة مباشر (فيديو+صوت، يُفضَّل ≤480p) لمحرر القص — اختياري
+        var preview = ""
+        var bestScore = -100000
+        for (i in 0 until arr.length()) {
+            val f = arr.optJSONObject(i) ?: continue
+            val pu = str(f, "url")
+            val pp = str(f, "protocol").lowercase()
+            if (pu.isEmpty() || !(pp == "https" || pp == "http")) continue
+            if (str(f, "vcodec") == "none" || str(f, "acodec") == "none") continue
+            val pe = str(f, "ext").lowercase()
+            if (pe != "mp4" && pe != "webm" && pe != "m4v") continue
+            val ph = f.optInt("height", 0)
+            val score = (if (ph in 1..480) 1000 + ph else 1000 - ph) + (if (pe == "mp4") 5 else 0)
+            if (score > bestScore) { bestScore = score; preview = pu }
+        }
+        if (preview.isEmpty() && arr.length() == 0) {
+            val pu = str(info, "url")
+            if (pu.startsWith("http") && !pu.contains(".m3u8")) preview = pu
+        }
+
         var thumb = str(info, "thumbnail")
         if (thumb.isEmpty()) {
             val th = info.optJSONArray("thumbnails")
@@ -251,6 +271,7 @@ object Engine {
         return JSONObject()
             .put("title", str(info, "title").ifEmpty { str(info, "id") })
             .put("thumbnail", thumb)
+            .put("previewUrl", preview)
             .put("duration", duration)
             .put("uploader", str(info, "uploader"))
             .put("extractor", str(info, "extractor_key"))
